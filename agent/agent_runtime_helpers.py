@@ -791,6 +791,34 @@ def recover_with_credential_pool(
             agent._swap_credential(next_entry)
             return True, False
 
+    # ── Timeout / TTFB: soft-rotate to next credential ────────────────────
+    # TTFB errors (backend accepts TCP but sends no stream bytes) are
+    # classified as FailoverReason.timeout.  The standard retry loop retries
+    # the *same* credential 3× without rotating, then fails when
+    # fallback_providers is empty.
+    #
+    # Fix: on timeout we soft-rotate to the next pool entry WITHOUT marking
+    # the current one permanently exhausted (TTFB is transient — a 1 h TTL
+    # would lock out caamgpt4 for no good reason).  We use status_code=401
+    # which carries a short 5-minute cooldown, letting caamgpt4 recover
+    # quickly once the backend stabilises.  If diniday711 also times out the
+    # pool is empty and we fall through normally.
+    if effective_reason == FailoverReason.timeout:
+        current_entry = pool.current()
+        if current_entry is not None:
+            next_entry = pool.mark_exhausted_and_rotate(
+                status_code=401,   # 5-minute TTL — transient, not permanent
+                error_context={"reason": "ttfb_timeout", "message": "TTFB cutoff — soft rotate"},
+            )
+            if next_entry is not None:
+                _ra().logger.info(
+                    "TTFB timeout on credential %s — soft-rotated to pool entry %s (5 min cooldown)",
+                    getattr(current_entry, "label", getattr(current_entry, "id", "?")),
+                    getattr(next_entry, "label", getattr(next_entry, "id", "?")),
+                )
+                agent._swap_credential(next_entry)
+                return True, has_retried_429
+
     return False, has_retried_429
 
 
