@@ -135,6 +135,217 @@ def check_discord_requirements() -> bool:
     return True
 
 
+def _neuter_outgoing_mentions(content: str) -> str:
+    """Make accidental mentions inert for specialist bots.
+
+    Orchestrators intentionally send real <@bot_id> mentions. Specialist bots
+    should never wake other bots; if a model emits <@...>, turn it into inert
+    text before Discord parses it.
+    """
+    raw = os.getenv("DISCORD_NEUTER_OUTGOING_MENTIONS", "").strip().lower()
+    if raw not in {"true", "1", "yes", "on"}:
+        return content
+    content = re.sub(r"<@!?([0-9]+)>", r"@user-\1", content)
+    content = re.sub(r"<@&([0-9]+)>", r"@role-\1", content)
+    content = content.replace("@everyone", "@ everyone").replace("@here", "@ here")
+    return content
+
+
+def _strip_meeting_control_echo(content: str) -> str:
+    """Remove copied meeting-control prompts from specialist bot output.
+
+    Orchestrators intentionally publish MEETING_OPEN / ROUND control blocks.
+    Specialist models sometimes echo that prompt before their actual THESIS.
+    Strip only for profiles that opt in, preserving the substantive answer.
+    """
+    raw = os.getenv("DISCORD_STRIP_MEETING_CONTROL_ECHO", "").strip().lower()
+    if raw not in {"true", "1", "yes", "on"}:
+        return content
+
+    marker_match = re.search(
+        r"\b(THESIS|EVIDENCE|CONCERN|RECOMMENDATION|HANDOFF)\b\s*[/:\-]",
+        content,
+        flags=re.IGNORECASE,
+    )
+    if marker_match and "MEETING_OPEN" in content[: marker_match.start()]:
+        return content[marker_match.start() :].lstrip()
+
+    # Some models echo the whole one-line meeting invitation and never reach a
+    # useful section marker. In specialist mode that line is pure control noise.
+    if content.lstrip().startswith("MEETING_OPEN"):
+        return ""
+
+    kept = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("MEETING_OPEN", "ROUND ")):
+            continue
+        if stripped.startswith("아래 전문봇") or stripped.startswith("전문봇은"):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip() or content
+
+
+
+def _strip_discord_internal_status(content: str) -> str:
+    """Remove internal runtime/tool status lines before posting to Discord."""
+    if not content:
+        return content
+    kept = []
+    skip_next_tool_continuation = False
+    status_needles = (
+        'skill_view:',
+        'delegate_task:',
+        'browser_console',
+        'read_file:',
+        'patch:',
+        'send_message:',
+        'write_file:',
+        'run_command:',
+        'shell_command:',
+        'bash:',
+        'python:',
+        '/home/dini/wiki/wiki_load.py',
+        'wiki_load.py',
+    )
+    for line in content.splitlines():
+        stripped = line.strip()
+        lower = stripped.lower()
+        if skip_next_tool_continuation and (
+            not stripped
+            or stripped.startswith('"')
+            or stripped.startswith("'")
+            or stripped.startswith('`')
+            or stripped.startswith('(')
+            or line.startswith(' ')
+        ):
+            continue
+        skip_next_tool_continuation = False
+        if (
+            any(needle in lower for needle in status_needles)
+            or 'interrupting current task' in lower
+            or lower.startswith('? interrupting')
+            or lower.startswith('gateway shutting down')
+            or lower.startswith('?? gateway shutting down')
+            or lower.startswith('python3 ') and 'wiki' in lower
+        ):
+            skip_next_tool_continuation = True
+            continue
+        kept.append(line)
+    cleaned = '\n'.join(kept).strip()
+    # Some model outputs repeat the final meeting block after tool-status lines.
+    # Keep only the last complete final block so Discord shows one closeout.
+    for marker in ('SYNTHESIS', 'ACTION_ITEMS'):
+        first = cleaned.find(marker)
+        last = cleaned.rfind(marker)
+        if first != -1 and last != first and 'MEETING_CLOSED' in cleaned[last:]:
+            cleaned = cleaned[last:].strip()
+            break
+    return cleaned
+
+
+def _ensure_bot_room_specialist_mention(content: str) -> str:
+    """Ensure a chair's MEETING_OPEN message actually summons configured specialists."""
+    if not content:
+        return content
+    required_raw = os.getenv("DISCORD_REQUIRED_BOT_ROOM_SPECIALISTS", "").strip()
+    if not required_raw:
+        return content
+    if "MEETING_OPEN" not in content:
+        return content
+    if "<@" in content:
+        return content
+    mentions = []
+    for raw in required_raw.split(","):
+        bot_id = raw.strip().strip("<@!>")
+        if bot_id.isdigit():
+            mentions.append(f"<@{bot_id}>")
+    if not mentions:
+        return content
+    question = os.getenv(
+        "DISCORD_REQUIRED_BOT_ROOM_QUESTION",
+        "[QUESTION] 이 회의 주제에 대해 네 역할 관점의 1차 의견과 핵심 리스크를 말해줘.",
+    ).replace("\\n", "\n").strip()
+    summon = " ".join(mentions)
+    return f"{content.rstrip()}\n\n{summon} {question}".strip()
+
+def _is_meeting_noise(content: str) -> bool:
+    """Return True for low-information bot-room filler replies."""
+    raw = os.getenv("DISCORD_FILTER_MEETING_NOISE", "").strip().lower()
+    if raw not in {"true", "1", "yes", "on"}:
+        return False
+    stripped = (content or "").strip()
+    if not stripped:
+        return True
+    compact = re.sub(r"\s+", "", stripped).lower()
+    if len(compact) <= 3:
+        return True
+    noise_prefixes = (
+        "호출완료",
+        "열었음",
+        "전송됨",
+        "완료",
+        "확인",
+        "ack",
+    )
+    if any(compact.startswith(prefix) for prefix in noise_prefixes):
+        return True
+    return compact in {
+        "호출완료.",
+        "호출완료",
+        "열었음.",
+        "열었음",
+        "전송됨.",
+        "전송됨",
+        "완료.",
+        "완료",
+        "ok",
+        "okay",
+        "done",
+    }
+
+
+def _meeting_noise_fallback() -> Optional[str]:
+    """Optional substantive replacement when a bot-room reply is only filler."""
+    raw = os.getenv("DISCORD_MEETING_NOISE_FALLBACK", "").strip()
+    if not raw:
+        return None
+    return raw.replace("\\n", "\n").strip() or None
+
+
+def _should_replace_with_meeting_fallback(content: str, fallback: Optional[str]) -> bool:
+    """Use fallback for short non-structured bot-room replies."""
+    if not fallback:
+        return False
+    marker_match = re.search(
+        r"\b(THESIS|EVIDENCE|CONCERN|RECOMMENDATION|HANDOFF|SYNTHESIS)\b\s*[/:\-]",
+        content or "",
+        flags=re.IGNORECASE,
+    )
+    if marker_match:
+        return False
+    compact = re.sub(r"\s+", "", (content or "")).lower()
+    return len(compact) <= 40
+
+
+def _is_discord_meeting_target(channel: Any) -> bool:
+    """Return True when outbound cleanup is targeting a configured meeting room/thread.
+
+    ``DISCORD_MEETING_NOISE_FALLBACK`` exists to repair low-information
+    bot-room meeting turns. It must not run in a bot's home channel; otherwise
+    short natural replies such as "?????" get replaced with a THESIS block.
+    """
+    raw = os.getenv("DISCORD_AUTO_THREAD_CHANNELS", "").strip()
+    meeting_channels = {ch.strip() for ch in raw.split(",") if ch.strip()}
+    if not meeting_channels:
+        return False
+    if "*" in meeting_channels:
+        return True
+    channel_id = str(getattr(channel, "id", "") or "")
+    parent_id = str(getattr(channel, "parent_id", "") or "")
+    return channel_id in meeting_channels or parent_id in meeting_channels
+
+
 def _build_allowed_mentions():
     """Build Discord ``AllowedMentions`` with safe defaults, overridable via env.
 
@@ -781,6 +992,19 @@ class DiscordAdapter(BasePlatformAdapter):
                 if message.type not in {discord.MessageType.default, discord.MessageType.reply}:
                     return
 
+                mention_role_ids_raw = os.getenv("DISCORD_MENTION_ROLE_IDS", "")
+                mention_role_ids = {
+                    role_id.strip()
+                    for role_id in mention_role_ids_raw.split(",")
+                    if role_id.strip()
+                }
+                role_mentioned = False
+                if mention_role_ids and getattr(message, "role_mentions", None):
+                    role_mentioned = any(
+                        str(getattr(role, "id", "")) in mention_role_ids
+                        for role in message.role_mentions
+                    )
+
                 # Bot message filtering (DISCORD_ALLOW_BOTS):
                 #   "none"     — ignore all other bots (default)
                 #   "mentions" — accept bot messages only when they @mention us
@@ -790,13 +1014,42 @@ class DiscordAdapter(BasePlatformAdapter):
                 # not being in DISCORD_ALLOWED_USERS (fixes #4466).
                 if getattr(message.author, "bot", False):
                     allow_bots = os.getenv("DISCORD_ALLOW_BOTS", "none").lower().strip()
+                    allowed_bot_senders_raw = os.getenv(
+                        "DISCORD_ALLOWED_BOT_SENDERS", ""
+                    )
+                    allowed_bot_senders = {
+                        bot_id.strip()
+                        for bot_id in allowed_bot_senders_raw.split(",")
+                        if bot_id.strip()
+                    }
+                    sender_id = str(getattr(message.author, "id", ""))
+                    sender_allowed = not allowed_bot_senders or sender_id in allowed_bot_senders
+                    accept_bot_room_replies = os.getenv(
+                        "DISCORD_ACCEPT_BOT_ROOM_REPLIES", "false"
+                    ).lower().strip() in {"true", "1", "yes", "on"}
+                    is_allowed_bot_room_reply = (
+                        accept_bot_room_replies
+                        and bool(allowed_bot_senders)
+                        and sender_allowed
+                        and _is_discord_meeting_target(message.channel)
+                    )
                     if allow_bots == "none":
                         return
                     elif allow_bots == "mentions":
-                        if not self._client.user or self._client.user not in message.mentions:
+                        if (
+                            not self._client.user
+                            or (
+                                self._client.user not in message.mentions
+                                and not role_mentioned
+                                and not is_allowed_bot_room_reply
+                            )
+                        ):
                             return
-                    # "all" falls through; bot is permitted — skip the
+                    if allowed_bot_senders and not sender_allowed:
+                        return
+                    # "all" falls through; bot is permitted ? skip the
                     # human-user allowlist below (bots aren't in it).
+
                 else:
                     # Non-bot: enforce the configured user/role allowlists.
                     # Pass guild + is_dm so role checks are scoped to the
@@ -1453,6 +1706,28 @@ class DiscordAdapter(BasePlatformAdapter):
                 return await self._send_to_forum(channel, content)
 
             # Format and split message if needed
+            content = _strip_discord_internal_status(content)
+            content = _strip_meeting_control_echo(content)
+            fallback = _meeting_noise_fallback()
+            if _is_discord_meeting_target(channel):
+                content = _ensure_bot_room_specialist_mention(content)
+                if _is_meeting_noise(content) or _should_replace_with_meeting_fallback(content, fallback):
+                    if fallback:
+                        logger.info("[%s] Replaced meeting-noise Discord message with fallback", self.name)
+                        content = fallback
+                    else:
+                        logger.info("[%s] Dropped meeting-noise Discord message: %r", self.name, content[:40])
+                        return SendResult(
+                            success=True,
+                            raw_response={"filtered": "meeting_noise"},
+                        )
+            if not content.strip():
+                logger.info("[%s] Dropped empty Discord message after output cleanup", self.name)
+                return SendResult(
+                    success=True,
+                    raw_response={"filtered": "empty_after_cleanup"},
+                )
+            content = _neuter_outgoing_mentions(content)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
 
@@ -1478,6 +1753,7 @@ class DiscordAdapter(BasePlatformAdapter):
                     msg = await channel.send(
                         content=chunk,
                         reference=chunk_reference,
+                        allowed_mentions=_build_allowed_mentions(),
                     )
                 except Exception as e:
                     err_text = str(e)
@@ -1500,6 +1776,7 @@ class DiscordAdapter(BasePlatformAdapter):
                         msg = await channel.send(
                             content=chunk,
                             reference=None,
+                            allowed_mentions=_build_allowed_mentions(),
                         )
                     else:
                         raise
@@ -4740,10 +5017,27 @@ class DiscordAdapter(BasePlatformAdapter):
             if snapshot_text_parts and not raw_content:
                 raw_content = "\n".join(snapshot_text_parts)
                 normalized_content = raw_content
+        mention_role_ids_raw = os.getenv("DISCORD_MENTION_ROLE_IDS", "")
+        mention_role_ids = {
+            role_id.strip()
+            for role_id in mention_role_ids_raw.split(",")
+            if role_id.strip()
+        }
+        role_mentioned = False
+        if mention_role_ids and getattr(message, "role_mentions", None):
+            role_mentioned = any(
+                str(getattr(role, "id", "")) in mention_role_ids
+                for role in message.role_mentions
+            )
         if self._client.user and self._client.user in message.mentions:
             mention_prefix = True
             normalized_content = normalized_content.replace(f"<@{self._client.user.id}>", "").strip()
             normalized_content = normalized_content.replace(f"<@!{self._client.user.id}>", "").strip()
+            message.content = normalized_content
+        if role_mentioned:
+            mention_prefix = True
+            for role_id in mention_role_ids:
+                normalized_content = normalized_content.replace(f"<@&{role_id}>", "").strip()
             message.content = normalized_content
         if not isinstance(message.channel, discord.DMChannel):
             channel_ids = {str(message.channel.id)}
@@ -4803,7 +5097,10 @@ class DiscordAdapter(BasePlatformAdapter):
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels_raw = os.getenv("DISCORD_NO_THREAD_CHANNELS", "")
             no_thread_channels = {ch.strip() for ch in no_thread_channels_raw.split(",") if ch.strip()}
-            skip_thread = bool(channel_ids & no_thread_channels) or is_free_channel
+            force_thread_channels_raw = os.getenv("DISCORD_AUTO_THREAD_CHANNELS", "")
+            force_thread_channels = {ch.strip() for ch in force_thread_channels_raw.split(",") if ch.strip()}
+            force_thread = "*" in force_thread_channels or bool(channel_ids & force_thread_channels)
+            skip_thread = (not force_thread) and (bool(channel_ids & no_thread_channels) or is_free_channel)
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
@@ -6411,6 +6708,11 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
         os.environ["DISCORD_FREE_RESPONSE_CHANNELS"] = str(frc)
     if "auto_thread" in discord_cfg and not os.getenv("DISCORD_AUTO_THREAD"):
         os.environ["DISCORD_AUTO_THREAD"] = str(discord_cfg["auto_thread"]).lower()
+    atc = discord_cfg.get("auto_thread_channels")
+    if atc is not None and not os.getenv("DISCORD_AUTO_THREAD_CHANNELS"):
+        if isinstance(atc, list):
+            atc = ",".join(str(v) for v in atc)
+        os.environ["DISCORD_AUTO_THREAD_CHANNELS"] = str(atc)
     if "reactions" in discord_cfg and not os.getenv("DISCORD_REACTIONS"):
         os.environ["DISCORD_REACTIONS"] = str(discord_cfg["reactions"]).lower()
     # ignored_channels: channels where bot never responds (even when mentioned)
