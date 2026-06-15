@@ -29,7 +29,7 @@ TRUNCATED_VISIBLE = 3800
 # wild. Anchored to start/end so substantive messages that merely *contain* the
 # word "silent" are never matched.
 _SILENCE_NARRATION = re.compile(
-    r'^[\s*_~`]*\(?\s*(silent|silence|no\s+response|no\s+reply)\s*\.?\)?[\s*_~`]*$'
+    r'^[\s*_~`]*\(?\s*(silent|silence|no\s+response|no\s+reply|\ub300\uae30|\ub300\uae30\s*\uc720\uc9c0|\ud655\uc778|\uc218\uc9d1|\ucd94\uac00\s*\uc9c0\uc2dc\s*\ub300\uae30)\s*\.?\)?[\s*_~`]*$'
     r'|^[\s*_~`]*[\U0001F507\.\u2026]+[\s*_~`]*$',
     re.IGNORECASE,
 )
@@ -48,6 +48,83 @@ def _is_silence_narration(content: Optional[str]) -> bool:
     if not stripped or len(stripped) > 64:  # length guard
         return False
     return bool(_SILENCE_NARRATION.match(stripped))
+
+
+def _strip_meeting_control_echo(content: Optional[str]) -> Optional[str]:
+    """Drop copied MEETING_OPEN prompts from specialist Discord output."""
+    raw = os.getenv("DISCORD_STRIP_MEETING_CONTROL_ECHO", "").strip().lower()
+    if raw not in {"true", "1", "yes", "on"} or not content:
+        return content
+
+    marker_match = re.search(
+        r"\b(THESIS|EVIDENCE|CONCERN|RECOMMENDATION|HANDOFF)\b\s*[/:\-]",
+        content,
+        flags=re.IGNORECASE,
+    )
+    if marker_match and "MEETING_OPEN" in content[: marker_match.start()]:
+        return content[marker_match.start() :].lstrip()
+
+    if content.lstrip().startswith("MEETING_OPEN"):
+        return ""
+
+    return content
+
+
+def _is_meeting_noise(content: Optional[str]) -> bool:
+    """Return True for low-information bot-room filler replies."""
+    raw = os.getenv("DISCORD_FILTER_MEETING_NOISE", "").strip().lower()
+    if raw not in {"true", "1", "yes", "on"} or not content:
+        return False
+    stripped = content.strip()
+    if not stripped:
+        return True
+    compact = re.sub(r"\s+", "", stripped).lower()
+    if len(compact) <= 3:
+        return True
+    noise_prefixes = (
+        "호출완료",
+        "열었음",
+        "전송됨",
+        "완료",
+        "확인",
+        "ack",
+    )
+    if any(compact.startswith(prefix) for prefix in noise_prefixes):
+        return True
+    return compact in {
+        "호출완료.",
+        "호출완료",
+        "열었음.",
+        "열었음",
+        "전송됨.",
+        "전송됨",
+        "완료.",
+        "완료",
+        "ok",
+        "okay",
+        "done",
+    }
+
+
+def _meeting_noise_fallback() -> Optional[str]:
+    raw = os.getenv("DISCORD_MEETING_NOISE_FALLBACK", "").strip()
+    if not raw:
+        return None
+    return raw.replace("\\n", "\n").strip() or None
+
+
+def _should_replace_with_meeting_fallback(content: Optional[str], fallback: Optional[str]) -> bool:
+    if not fallback:
+        return False
+    marker_match = re.search(
+        r"\b(THESIS|EVIDENCE|CONCERN|RECOMMENDATION|HANDOFF|SYNTHESIS)\b\s*[/:\-]",
+        content or "",
+        flags=re.IGNORECASE,
+    )
+    if marker_match:
+        return False
+    compact = re.sub(r"\s+", "", content or "").lower()
+    return len(compact) <= 40
 
 from .config import Platform, GatewayConfig
 from .session import SessionSource
@@ -347,6 +424,43 @@ class DeliveryRouter:
                 "delivered": False,
             }
 
+        fallback = _meeting_noise_fallback()
+        if _is_meeting_noise(content) or _should_replace_with_meeting_fallback(content, fallback):
+            if fallback:
+                logger.warning(
+                    "Replaced meeting-noise outbound to %s (chat=%s) with fallback",
+                    target.platform.value,
+                    target.chat_id,
+                )
+                content = fallback
+            else:
+                logger.warning(
+                    "Dropped meeting-noise outbound to %s (chat=%s): %r",
+                    target.platform.value,
+                    target.chat_id,
+                    content[:40],
+                )
+                return {
+                    "success": True,
+                    "filtered": "meeting_noise",
+                    "delivered": False,
+                }
+
+        cleaned_content = _strip_meeting_control_echo(content)
+        if cleaned_content != content:
+            content = cleaned_content or ""
+            if not content.strip():
+                logger.warning(
+                    "Dropped meeting-control echo outbound to %s (chat=%s)",
+                    target.platform.value,
+                    target.chat_id,
+                )
+                return {
+                    "success": True,
+                    "filtered": "meeting_control_echo",
+                    "delivered": False,
+                }
+
         send_metadata = dict(metadata or {})
         is_named_telegram_private_topic = False
         named_telegram_private_topic_name: Optional[str] = None
@@ -427,7 +541,3 @@ class DeliveryRouter:
             if _send_result_failed(result):
                 raise RuntimeError(_send_result_error(result) or f"{target.platform.value} delivery failed")
         return result
-
-
-
-
