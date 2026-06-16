@@ -209,6 +209,30 @@ class TestPoolRotationCycle:
         )
         assert recovered is False
 
+    def test_timeout_soft_rotates_to_next(self):
+        """Timeout/TTFB should soft-rotate instead of retrying same credential."""
+        from agent.error_classifier import FailoverReason
+
+        agent, pool, entries = self._make_agent_with_pool(2)
+        pool.current.return_value = entries[0]
+
+        recovered, has_retried = agent._recover_with_credential_pool(
+            status_code=None,
+            has_retried_429=False,
+            classified_reason=FailoverReason.timeout,
+        )
+
+        assert recovered is True
+        assert has_retried is False
+        pool.mark_exhausted_and_rotate.assert_called_once_with(
+            status_code=401,
+            error_context={
+                "reason": "ttfb_timeout",
+                "message": "TTFB cutoff — soft rotate",
+            },
+        )
+        agent._swap_credential.assert_called_once_with(entries[1])
+
     def test_402_immediate_rotation(self):
         """402 (billing) should immediately rotate, no retry-first."""
         agent, pool, entries = self._make_agent_with_pool(3)
