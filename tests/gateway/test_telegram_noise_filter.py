@@ -23,12 +23,31 @@ def test_telegram_status_suppresses_auxiliary_and_retry_noise():
         assert _prepare_gateway_status_message(Platform.TELEGRAM, "warn", message) is None
 
 
-def test_non_telegram_status_is_unchanged():
-    """The Telegram quieting policy must not hide CLI/Discord diagnostics."""
+def test_non_chat_status_is_unchanged():
+    """The chat quieting policy must not hide local diagnostics."""
     message = "⏳ Retrying in 4.2s (attempt 1/3)..."
 
-    assert _prepare_gateway_status_message(Platform.DISCORD, "lifecycle", message) == message
     assert _prepare_gateway_status_message("local", "lifecycle", message) == message
+
+
+def test_discord_status_suppresses_compression_noise():
+    """Compression lifecycle chatter should stay out of Discord channels."""
+    assert (
+        _prepare_gateway_status_message(
+            Platform.DISCORD,
+            "lifecycle",
+            "🗜️ Compacting context — summarizing earlier conversation so I can continue...",
+        )
+        is None
+    )
+    assert (
+        _prepare_gateway_status_message(
+            Platform.DISCORD,
+            "lifecycle",
+            "📦 Preflight compression: ~137,140 tokens >= 122,400 threshold. This may take a moment.",
+        )
+        is None
+    )
 
 
 def test_telegram_status_sanitizes_raw_provider_security_errors():
